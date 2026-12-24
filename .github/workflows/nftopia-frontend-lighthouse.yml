@@ -94,3 +94,98 @@ jobs:
           name: lighthouse-report
           path: nftopia-frontend/.lighthouseci
           retention-days: 7
+
+  # The auction detail page needs the auction from the API, so it cannot be
+  # audited by the job above (no backend). This job builds the app against the
+  # deterministic e2e mock backend and audits that page with
+  # nftopia-frontend/lighthouserc.auction.js, so LCP on the hero image is
+  # gated. It runs in parallel and builds separately, because pointing the
+  # build above at the mock would change what the other audited pages render.
+  lighthouse-auction:
+    name: Lighthouse (auction detail)
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: ./nftopia-frontend
+
+    env:
+      NEXT_PUBLIC_API_URL: http://127.0.0.1:4321
+      NEXT_PUBLIC_GRAPHQL_URL: http://127.0.0.1:4321/graphql
+      NEXT_PUBLIC_GRAPHQL_WS_URL: ws://127.0.0.1:4321/graphql
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Detect package manager
+        id: detect
+        run: |
+          if [ -f pnpm-lock.yaml ]; then
+            echo "manager=pnpm" >> $GITHUB_OUTPUT
+          elif [ -f package-lock.json ]; then
+            echo "manager=npm" >> $GITHUB_OUTPUT
+          else
+            echo "No lockfile found. CI requires a lockfile."
+            exit 1
+          fi
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: ${{ steps.detect.outputs.manager }}
+          cache-dependency-path: |
+            nftopia-frontend/pnpm-lock.yaml
+            nftopia-frontend/package-lock.json
+
+      - name: Setup pnpm
+        if: steps.detect.outputs.manager == 'pnpm'
+        uses: pnpm/action-setup@v3
+        with:
+          version: 10
+
+      - name: Install dependencies (pnpm)
+        if: steps.detect.outputs.manager == 'pnpm'
+        run: pnpm install --frozen-lockfile
+
+      - name: Install dependencies (npm)
+        if: steps.detect.outputs.manager == 'npm'
+        run: npm ci
+
+      # NEXT_PUBLIC_* values are inlined at build time, so the build itself
+      # must see the mock backend URLs (set in the job env above).
+      - name: Build Next.js
+        run: |
+          if [ "${{ steps.detect.outputs.manager }}" = "pnpm" ]; then
+            pnpm run build
+          else
+            npm run build
+          fi
+
+      - name: Start mock backend
+        run: |
+          nohup node e2e/mock-backend.mjs > mock-backend.log 2>&1 &
+          for i in $(seq 1 30); do
+            curl -sf http://127.0.0.1:4321/health && exit 0
+            sleep 1
+          done
+          echo "Mock backend did not start"; cat mock-backend.log; exit 1
+
+      - name: Run Lighthouse CI budgets (auction detail)
+        run: |
+          if [ "${{ steps.detect.outputs.manager }}" = "pnpm" ]; then
+            pnpm exec lhci autorun --config=lighthouserc.auction.js
+          else
+            npx lhci autorun --config=lighthouserc.auction.js
+          fi
+        env:
+          LHCI_GITHUB_APP_TOKEN: ${{ secrets.LHCI_GITHUB_APP_TOKEN }}
+
+      - name: Upload Lighthouse report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: lighthouse-report-auction
+          path: nftopia-frontend/.lighthouseci
+          retention-days: 7

@@ -11,6 +11,7 @@
  * auction under test, POST /__reset restores the default active auction.
  */
 import { createServer } from "node:http";
+import { deflateSync } from "node:zlib";
 
 const PORT = Number(process.env.E2E_MOCK_API_PORT || 4321);
 
@@ -115,6 +116,59 @@ function withTypenames(auction) {
   };
 }
 
+/**
+ * The NFT hero image (`nft.image`). The auction detail page's largest element
+ * is this image, so Lighthouse (lighthouserc.auction.js) needs a real one to
+ * measure LCP against. It is generated once, dependency-free: a 1024x1024
+ * gradient PNG, roughly the shape of real NFT media.
+ */
+const CRC_TABLE = Array.from({ length: 256 }, (_, n) => {
+  let c = n;
+  for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  return c >>> 0;
+});
+
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (const byte of buf) c = CRC_TABLE[(c ^ byte) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type, data) {
+  const length = Buffer.alloc(4);
+  length.writeUInt32BE(data.length);
+  const body = Buffer.concat([Buffer.from(type, "ascii"), data]);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(body));
+  return Buffer.concat([length, body, crc]);
+}
+
+function gradientPng(size) {
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(size, 0);
+  header.writeUInt32BE(size, 4);
+  header[8] = 8; // bit depth
+  header[9] = 2; // colour type: RGB
+  const rows = Buffer.alloc(size * (1 + size * 3));
+  for (let y = 0; y < size; y++) {
+    const row = y * (1 + size * 3); // each row starts with filter byte 0
+    for (let x = 0; x < size; x++) {
+      const i = row + 1 + x * 3;
+      rows[i] = (x * 255) / size;
+      rows[i + 1] = 40;
+      rows[i + 2] = (y * 255) / size;
+    }
+  }
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk("IHDR", header),
+    pngChunk("IDAT", deflateSync(rows)),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+const ORB_PNG = gradientPng(1024);
+
 function sendJson(req, res, status, body) {
   const payload = JSON.stringify(body);
   res.writeHead(status, {
@@ -160,6 +214,16 @@ const server = createServer(async (req, res) => {
       vary: "origin",
     });
     return res.end();
+  }
+
+  if (req.method === "GET" && url.pathname === "/assets/orb.png") {
+    res.writeHead(200, {
+      "content-type": "image/png",
+      "content-length": ORB_PNG.length,
+      "cache-control": "public, max-age=31536000, immutable",
+      "access-control-allow-origin": "*",
+    });
+    return res.end(ORB_PNG);
   }
 
   if (req.method === "GET" && url.pathname === "/health") {
